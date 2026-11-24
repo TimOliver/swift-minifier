@@ -54,7 +54,10 @@ Rules for anyone, human or AI, working on this repo:
    M-series Mac.
 5. **It never throws.** Input that doesn't lex cleanly, such as an unclosed
    string or comment, is copied through unchanged from the point where it
-   breaks.
+   breaks. So is JavaScript from the first point where the lexer can't be
+   certain what a `/` means, or meets a non-ASCII character or a backslash
+   outside strings, templates, regular expressions and comments (see
+   "Decisions").
 
 ## Non-goals
 
@@ -66,6 +69,9 @@ Rules for anyone, human or AI, working on this repo:
   0.2–0.6 KB of compressed size per page), and HTML is the riskiest format
   to minify.
 - **Source maps, bundling, vendor prefixes.**
+- **JSX, TypeScript and Flow.** They aren't JavaScript as ECMA-262 defines
+  it. Lexed as JavaScript, their text would be damaged, so compile them
+  first.
 
 One small exception to "whitespace and comments only": the CSS minifier may
 drop the `;` right before a `}`. The CSS grammar makes it optional, and
@@ -102,19 +108,28 @@ type names spell everything out (`JavaScript`, not `JS`).
 ## Working on bytes
 
 Both minifiers work on UTF-8 bytes and never decode. All of the syntax that
-matters is ASCII. **Any byte ≥ 0x80 is treated as part of a word** (an
-identifier, or for CSS a name) and copied as is. That's always safe:
+matters is ASCII. A byte ≥ 0x80 is never changed, and what the minifier
+does around one depends on the language:
 
 - **CSS:** a non-ASCII byte is a name byte, as CSS Syntax 3 defines it, and
   the ordinary rules apply around it: `é , ü{}` gives `é,ü{}`. Two names
   still can't run together, because the rule that keeps tokens apart (R3)
   always keeps the space between two idents.
-- **JavaScript:** whitespace is never removed next to a non-ASCII byte, so
-  non-ASCII identifiers can't run together. The cost is a few bytes kept
-  around non-ASCII text, which is rare in code.
-- Non-ASCII whitespace and line terminators (U+00A0, U+FEFF, U+2028,
-  U+2029) are left exactly where they are. U+2028 and U+2029 matter for
-  automatic semicolon insertion, so leaving them in place keeps the meaning.
+- **JavaScript:** inside strings, templates, regular expressions and
+  comments, non-ASCII bytes are copied like any others. Anywhere else, **the
+  lexer stops at the first one** (J8) and the rest of the file is copied as
+  written. Such a byte may be part of a name (`é`), or it may be whitespace
+  or a line terminator (U+00A0, U+FEFF, U+2028, U+2029). Telling them apart
+  takes decoding and the Unicode tables, and reading on without knowing
+  would need a special case for every place where a hidden space or line
+  break changes the meaning. A backslash in code, which can only be the
+  `\u` escape of a name, stops the lexer the same way.
+- **U+2028 and U+2029** (the bytes E2 80 A8 and E2 80 A9) are the two
+  non-ASCII characters the JavaScript lexer recognises, because ECMA-262
+  §12.3 makes them line terminators. They end a `//` comment and a hashbang
+  line, make a `/* */` comment count as a line break, and can't appear in
+  a regular expression (J8). Without that, a `//` comment would run on and
+  swallow the code after it.
 - A byte order mark (U+FEFF, the bytes EF BB BF) at the very start of the
   input is copied through, and the rest is minified as if it were the
   whole input. Anywhere else, its bytes are ordinary non-ASCII bytes.
@@ -324,71 +339,206 @@ name, so these lists will need extending as CSS grows.
 
 ## JavaScript: how it works
 
-1. **Lex** following ECMA-262 §12:
-   - comments
-   - identifiers and reserved words, including `\u` escapes and private
-     names (`#x`)
-   - punctuators
-   - numeric literals (`1_000`, `0x`, `1n`, `.5`, `1e3`)
-   - string literals
-   - template literals, with a stack so `${ … }` and templates nested
-     inside them work to any depth
-   - regular expression literals, including `/[/]/` classes and flags
-   - a hashbang comment at the very start (§12.5)
-2. **Regex or division.** The spec decides whether `/` starts a regex from
-   the syntax around it. Without a full parser, decide from the previous
-   significant token:
-   - **Regex** after:
-     - the start of input
-     - any punctuator except `)`, `]` and `}`, including `=>`, `>`, `>=`
-       and `=`
-     - the keywords `return typeof instanceof in of new delete void throw
-       case do else yield await` (but not as a property name: after a `.`,
-       a keyword is just a name, so `a.return / 2` is division)
-   - **Division** after: identifiers, literals, `]`, and the postfix
-     `++`/`--`.
-   - **After `)`:** it's a regex if that `)` closes the condition of
-     `if`, `while`, `for` or `with`. Track the keyword before each `(` on
-     a small stack. Otherwise it's division.
-   - **After `}`:** it's a regex if that `}` closes a *block*, division if
-     it closes an *expression* (an object literal, a function expression
-     or class body used as a value, or a template substitution). Track on
-     the brace stack whether each `{` opened a block or an expression,
-     based on the token before it.
-3. **Decide each whitespace run.** Remove it unless one of these holds:
-   - **Tokens would merge:**
-     - two word characters (identifier, keyword or number parts)
-     - `+ +`, `- -`, `+ ++` and `- --`
-     - `/` followed by `/` or `*`, which would start a comment
-     - a number followed by `.` (`1 .toString()`)
-     - `< !--` and `-- >`, which would form HTML-like comments in scripts
-       (Annex B.1.1)
-     - the hashbang line, which is always followed by its newline
-   - **A line break matters for automatic semicolon insertion (§12.10).**
-     Keep one `\n` (instead of a space or nothing) when the original
-     whitespace had a line terminator, and:
-     - the previous token can end a statement (an identifier, literal, `)`,
-       `]`, `}`, postfix `++`/`--`, or a keyword like `return`, `break`,
-       `continue`, `throw`, `yield`, `this`, `null`, `true`, `false`), and
-     - the next token can start one (an identifier, literal, `(`, `[`, `{`,
-       `+`, `-`, `*`, `++`, `--`, `!`, `~`, a regex, a template, a private
-       name, or a keyword).
+The lexer follows ECMA-262 §12 and turns the input into tokens that cover
+every byte. The minifier copies every significant token byte for byte and
+decides what to write for each gap between two of them: nothing, one space,
+or one line break. No token is ever added, removed or changed, and that
+includes semicolons.
 
-     This is deliberately broader than the spec's exact rules. It keeps a
-     few newlines that aren't strictly needed, but it can never change
-     where a statement ends. The restricted productions in §12.10.1
-     (`return⏎x`, `a⏎++b`, `async⏎function`, a newline before `=>`) are
-     all covered by it. Each one gets its own test.
+ECMA-262 decides what a `/` means from the grammar around it, which takes a
+parser. This lexer has none. It reads a `/` only where the previous token
+settles the question, and where it doesn't, it stops (J8) and copies the
+rest of the file as written. It never guesses.
 
-     `*` is on the list because of class bodies: `x⏎*gen(){}` is a field
-     followed by a generator method, and without the line break it's a
-     syntax error. It gets its own test too.
-4. **Comments:** dropped, but a multi-line comment that contains a line
-   terminator counts as a line terminator for rule 3. With
-   `keepBangComments`, `/*! … */` is kept.
-5. **Copied byte for byte:** strings, templates (including the code inside
-   `${ … }`, which is minified recursively by the same rules) and regex
-   bodies.
+### Words the rules use
+
+- A **significant token** is any token except whitespace and comments.
+- A **gap** is the whitespace and comments between two significant tokens,
+  A before it and B after it.
+- A **line break** is LF or CR in whitespace, or a `/* */` comment that
+  contains LF, CR, U+2028 or U+2029 (§12.4). The line end after a `//`
+  comment is whitespace like any other.
+- A **word byte** is an ASCII letter, a digit, `_` or `$`.
+- A **word** is an identifier name, keyword or reserved word (§12.7), made
+  of word bytes. A **private name** is `#` and a word.
+- A **property name** is a word right after `.` or `?.`. It's never a
+  keyword.
+- A token **ends an expression** if it's:
+  - a word that isn't a reserved word (§12.7.2) and isn't `of`
+  - one of `this` `null` `true` `false`
+  - a property name or a private name
+  - a number, a string, a regular expression, or a template or the last
+    part of one
+  - `]`
+  - a `)` that doesn't close a statement head
+- A **statement head** is the `( … )` after `if`, `while`, `for`,
+  `for await` or `with`, where the keyword isn't a property name. A
+  statement follows its `)`.
+
+### The lexer
+
+- **Whitespace** is tab, vertical tab, form feed, space, LF and CR.
+- **Comments:** `//` to the next LF, CR, U+2028 or U+2029, and `/* … */`.
+- **A hashbang line** (`#!`, §12.5) only at the very start, after a byte
+  order mark if there is one.
+- **Words and private names.** A name written with a `\u` escape isn't
+  read: the backslash stops the lexer (J8).
+- **Numbers** (§12.9.3): `0x`, `0o` and `0b` forms, decimals with a
+  fraction and an exponent, `_` separators and the `n` suffix. A number
+  takes every ASCII word byte that follows it directly, so text that isn't
+  a valid number stays in one piece. A legacy octal literal (`0` followed
+  only by digits `0` to `7`, Annex B.1.1) takes no fraction and no
+  exponent: `017.toString()` is `017`, then `.`, then a name.
+- **Strings** (§12.9.4), where a backslash takes the next character with
+  it, and a backslash before CR LF takes both.
+- **Punctuators** (§12.8), longest match first. `?.` isn't taken when a
+  digit follows.
+- **Templates** (§12.9.6). An explicit stack tracks each open `(`, `{` and
+  `${`, so the `}` that closes a `${ … }` carries on with the template's
+  text, to any depth, without recursion. The code inside `${ … }` is lexed
+  and minified like any other code.
+- **Regular expressions** (§12.9.5): a backslash takes the next character
+  with it, a `/` inside `[ … ]` doesn't end the body, the class ends at the
+  first `]` whatever the flags, and the flags are the ASCII word bytes that
+  follow.
+
+### The rules
+
+**J1. Tokens are copied byte for byte.** That covers strings, template
+text, regular expressions, numbers and the hashbang line.
+
+**J2. What a `/` means.** `//` and `/*` always start comments. Any other
+`/` is read from the previous significant token:
+
+- **A regular expression** follows:
+  - the start of the input, or the hashbang line
+  - any punctuator except `)` `]` `}` `++` `--` `.` `?.`
+  - the `${` that opens a template substitution
+  - the `)` of a statement head
+  - one of the words `case` `default` `delete` `do` `else` `extends` `in`
+    `instanceof` `new` `return` `throw` `typeof` `void`, when it isn't a
+    property name
+- **A division** (`/` or `/=`) follows a token that ends an expression,
+  when no line break lies between them.
+- **Anything else is uncertain**, and the lexer stops (J8):
+  - after `}`: it may close a block or an object literal
+  - after `++` or `--`: either may be a prefix or a postfix operator
+  - after a token that ends an expression, with a line break between:
+    `var x⏎/re/.test(y)` starts a new statement in practice, and
+    `a = b⏎/hi/g` is a division (§12.10.3.1)
+  - after `yield`, `await` or `of`, which are keywords in some places and
+    plain names in others
+  - after any other reserved word, `.` or `?.`
+
+**J3. Tokens that would merge stay apart.** When the gap isn't empty and
+J4 writes no line break, one space is written if removing the gap would
+make the bytes lex differently:
+
+1. A ends with a word byte and B starts with a word byte. That covers
+   names, keywords, numbers, private names and the flags of a regular
+   expression.
+2. A is a number and B starts with a word byte or `.` (`1 .toString()`).
+   Or the three pieces of an exponent would meet: A is a number that ends
+   in `e` or `E` and B starts with `+` or `-` (`1e +5`), or A is a `+` or
+   `-` written directly after an `e` or `E` and B starts with a digit
+   (`1e+ 5`).
+3. A is `.` or `?.` and B starts with a digit. Or A is `.` and B is a
+   number that starts with `.`: with another `.` right before A, the three
+   would read as `...`.
+4. A is a regular expression and B starts with a word byte, which would
+   read as a flag (`/re/ in x`).
+5. A ends with `/` and B starts with `/` or `*`, which would start a
+   comment.
+6. A and B are both punctuators, and A followed by the first byte of B is
+   the start of a longer punctuator or of `//`, `/*`, `<!--` or `-->`:
+   `+ +`, `- --`, `= >`, `? .`, `. .`, `< !`, `-- >` and the like.
+7. A is `!` and B is `--`, so that an adjacent `<!` can never be completed
+   to `<!--`.
+
+`= -1` becomes `=-1` and `a-- - b` becomes `a---b`, because both lex the
+same way without the space. The second half of rule 2 doesn't check that a
+number stands before the sign, so `e+ 5` after a name that ends in `e`
+keeps its space too.
+
+**J4. Line breaks that may end a statement stay.** Automatic semicolon
+insertion (§12.10) depends on line breaks. When the gap contains one, a
+single `\n` is written, unless one of these holds:
+
+- **A can't end a statement:** A is a punctuator other than `)` `]` `}`
+  `++` `--`, or the `${` of a template.
+- **B can't start a statement or a class element:** B is a punctuator
+  other than `{` `(` `[` `+` `-` `*` `!` `~` `++` `--` `=>`, or B is the
+  `}` that closes a template substitution.
+
+When either holds, no semicolon could have been inserted there, so the
+line break goes and J3 decides between a space and nothing.
+
+This keeps more line breaks than the spec strictly needs, such as the one
+between `}` and the next statement, and it can never change where a
+statement ends. It covers every restricted production (`return⏎x`,
+`a⏎++b`, `yield⏎*x`, `async⏎function`, `using⏎x`), and these cases, each
+with its own test:
+
+- `var x⏎+1` and `import "a"⏎-1`: `+` and `-` can start a statement, so
+  the break stays even though A looks like the end of an expression.
+- `x⏎*gen(){}` and `x⏎[y]=1` in a class body: a field, then another
+  element.
+- A line break before `=>` stays. It's a syntax error with the break, and
+  must not become valid code without it.
+
+**J5. Comments are dropped.** One that contains a line break counts as a
+line break for J4. With `keepBangComments`, each `/*! … */` comment is
+written as it stands, in order, where the gap was. Then, if J4 keeps the
+gap's line break and no kept comment contains one, `\n` follows. A kept
+comment keeps A and B apart, so J3 writes no space. If A is the `/`
+operator, one space goes in front of the first kept comment, or the two
+would read as `//`.
+
+**J6. The start and the end of the file.**
+
+- A byte order mark at the very start is copied, and the rest is minified
+  as if it were the whole input.
+- A hashbang line is copied, and the line break after it (LF, CR or CR LF)
+  is written as `\n`. If the line ends with U+2028 or U+2029 instead, the
+  lexer stops there (J8) and those bytes are copied with the rest.
+- The gap before the first token and the gap after the last one write only
+  kept comments.
+
+**J7. Annex B HTML-like comments.** In a script, `<!--` starts a comment
+that runs to the end of the line, and so does a `-->` that comes first on
+its line. In a module they're ordinary operators. The minifier can't know
+which it has, so:
+
+- it never creates either sequence (J3.6, J3.7), and
+- it stops (J8) at a `<!--` anywhere, and at a `-->` that has no token
+  before it on its line or that starts the input. `x --> 0` on one line is
+  `x-- > 0` in both, and is minified.
+
+**J8. Where the lexer stops.** From the end of the last significant token
+before the trouble, everything is copied as written, to the end of the
+input. If there's no such token, copying starts after the hashbang line and
+its line break, or at the very start. The lexer stops at:
+
+1. a `/` whose meaning is uncertain (J2)
+2. a string or regular expression that reaches a line end (LF, CR, and for
+   a regular expression U+2028 or U+2029) or the end of the input, or
+   template text or a `/*` comment that reaches the end of the input
+3. `<!--`, or a `-->` as J7 describes
+4. a byte that can start no token: `#` without a name after it (other than
+   the hashbang), `@`, or a control character
+5. a `)` or `}` that doesn't match the innermost open `(`, `{` or `${`
+6. a non-ASCII byte or a backslash outside strings, templates, regular
+   expressions and comments ("Working on bytes"). A token that ends right
+   before it is still copied as a token: nothing after it is read, so
+   whatever it really is, the gap before it was decided the same way.
+
+A `(`, `{` or `${` that is still open when the input ends isn't a stop: the
+tokens just end there. The input is broken either way, and removing
+whitespace inside it can't mend it.
+
+What stopping costs is measured: `JavaScriptCorpusTests` reports how many
+files stop early, how many bytes went through unminified, and which of the
+six causes stopped them.
 
 ## Testing
 
@@ -405,13 +555,35 @@ name, so these lists will need extending as CSS grows.
    - The test checks that each output keeps the input's meaning, using
      test 3. Their expected outputs are only used for a size report.
 3. **Meaning check, the core of the project:**
-   - **JS:** parse input and output with acorn (`ecmaVersion: "latest"`,
-     trying script first, then module). Compare the ASTs with `start`,
-     `end` and location info removed. Run it over a large real-world set,
-     e.g. every `.js` file under a few `node_modules` folders. An earlier
-     check of this kind over about 1,200 files found three real bugs in
-     another minifier: a regex after `=>`, private class fields, and the
-     hashbang line.
+   - **JS:** `Scripts/js-meaning-check` parses input and output with acorn
+     (`ecmaVersion: "latest"`, as a script first, then as a module) and
+     compares the syntax trees with `start`, `end` and location info
+     removed. It also compares the tokens acorn reports while parsing, and
+     with `keepBangComments` checks that every `/*!` comment is still
+     there, in order. The syntax tree records neither the hashbang line nor
+     a byte order mark, so the tool checks those two itself. It also checks
+     that no output is longer than its input.
+     Run it over a large real-world set, e.g. every `.js` file under
+     a few `node_modules` folders. An earlier check of this kind over about
+     1,200 files found three real bugs in another minifier: a regex after
+     `=>`, private class fields, and the hashbang line. Its limits:
+     - A file acorn can't parse (JSX, TypeScript, syntax newer than acorn
+       knows, or broken code) isn't compared. The tool counts those files.
+       acorn 8.19.0 also rejects some valid code, such as `a?.in / 2`.
+     - Real files hold little unusual code. `check.mjs --fuzz N` makes up
+       token sequences with ASCII and non-ASCII whitespace between them and
+       checks those the same way, as a script and as a module. It also
+       reports an input acorn rejects whose output acorn accepts. The Swift
+       fuzz test can't stand in for it: it judges the output with the
+       minifier's own lexer, so it can't see what that lexer misreads.
+     - It's one parser at one version. acorn is used as a black box, and
+       it's a parser, not a minifier.
+     - A self-test feeds it pairs that must compare as different, such as
+       `a⏎++b` against `a++b`, to prove the check can fail.
+     - `JavaScriptCorpusTests` checks at token level, with the minifier's
+       own lexer, every script under the folders in `JS_CORPUS`, or an
+       evenly spaced sample of them (`JS_CORPUS_MAX_FILES`). It's run by
+       hand, like the CSS one.
    - **CSS:** load input and output into a real browser (WebKit via
      WKWebView, or Chromium via Playwright). Compare
      `document.styleSheets[0].cssRules` serialized as `cssText`, rule by
@@ -460,7 +632,8 @@ Sources/                       // the Minifier target (path: "Sources")
     CSSStructure.swift         // bracket partners and the malformed-input cut-off
     CSSContext.swift           // which context keeps a gap's whitespace
     CSSMinifier.swift
-    JavaScriptLexer.swift
+    JavaScriptLexer.swift      // tokens, regex or division, templates, where it stops
+    JavaScriptTokenPairs.swift // J3 and J4: what a gap must keep
     JavaScriptMinifier.swift
     ByteClass.swift            // byte classes and the byte order mark, shared by both
 Tests/                         // the MinifierTests target (path: "Tests")
@@ -468,13 +641,17 @@ Tests/                         // the MinifierTests target (path: "Tests")
     CSSTokenPairsTests.swift
     CSSRuleTests.swift
     CSSCorpusTests.swift       // token-level check over stylesheets on disk (CSS_CORPUS)
+    JavaScriptLexerTests.swift
+    JavaScriptTokenPairsTests.swift
     JavaScriptRuleTests.swift
+    JavaScriptPropertyTests.swift // seeded fuzz and hostile inputs
+    JavaScriptCorpusTests.swift // token-level check over scripts on disk (JS_CORPUS)
     PublicSuiteTests.swift
     PropertyTests.swift
     GoldenTests.swift
     Fixtures/
 Scripts/
-    js-meaning-check.mjs       // acorn AST comparison
+    js-meaning-check/          // acorn syntax tree comparison (Node)
     css-meaning-check/         // browser CSSOM comparison
 NOTICE                         // credits for third-party test inputs
 CHANGELOG.md
@@ -506,3 +683,20 @@ CHANGELOG.md
 - **Dropping `;` before `}` in CSS: kept.** It's the one exception to
   "whitespace and comments only". The grammar makes that `;` optional, and
   the browser meaning check covers it.
+- **JavaScript never guesses what a `/` means.** Telling a regular
+  expression from a division in every case takes a parser. Where the
+  previous token doesn't settle it (after `}`, after `++` or `--`, at the
+  start of a line, after `yield`, `await` or `of`), the minifier stops and
+  copies the rest of the file as written. That loses some savings in the
+  few files that do this and can't change what any file means. The
+  alternative, tracking blocks and expressions on a brace stack, is a
+  small parser whose mistakes would be silent.
+- **JavaScript stops at a non-ASCII character in code.** Outside strings,
+  templates, regular expressions and comments, a byte ≥ 0x80 may belong to
+  a name, or it may be whitespace or a line terminator, and the minifier
+  doesn't decode. Reading past it as part of a name was tried first. It
+  needed its own rule for every place where a hidden space or line break
+  matters (after a number, before a keyword, before a digit, before
+  `-->`), and each was found only after the one before. Stopping needs
+  none. In a sample of 20,000 real files, 12 stop for this reason and 0.2%
+  of all bytes go through unminified.
