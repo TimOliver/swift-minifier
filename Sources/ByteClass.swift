@@ -1,7 +1,8 @@
 // Byte classes shared by the CSS and JavaScript minifiers, and the byte order
 // mark both copy through. Bytes are never decoded: every byte >= 0x80 is
-// non-ASCII, which both treat as part of a name. The classes match the
-// definitions in CSS Syntax 3 §4.2.
+// non-ASCII. CSS treats one as part of a name; JavaScript stops at one in
+// code (DESIGN.md "Working on bytes"). The classes match the definitions in
+// CSS Syntax 3 §4.2.
 
 extension UInt8 {
     /// §4.2 digit: 0-9.
