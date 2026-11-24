@@ -1,0 +1,9 @@
+{
+  "name": "js-meaning-check",
+  "private": true,
+  "type": "module",
+  "description": "The acorn meaning check (DESIGN.md, Testing, item 3).",
+  "dependencies": {
+    "acorn": "8.19.0"
+  }
+}
